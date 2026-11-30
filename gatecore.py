@@ -1668,14 +1668,6 @@ function applyData(d){
     if(chg){var hd=$("#hbDot");if(hd){hd.classList.remove("hit");void hd.offsetWidth;hd.classList.add("hit")}}}
   window.__lastMetrics=d.metrics;drawChart(d.metrics);
 }
-function pollOnce(){fetch(BASE+"/api/status").then(function(r){return r.json()}).then(applyData).catch(function(){})}
-var es=null,esFails=0;
-function startStream(){
-  if(!("EventSource" in window)){setInterval(pollOnce,5000);pollOnce();return}
-  es=new EventSource(BASE+"/api/stream");
-  es.onmessage=function(ev){esFails=0;try{applyData(JSON.parse(ev.data))}catch(_){}};
-  es.onerror=function(){esFails++;if(esFails>=3){es.close();setInterval(pollOnce,5000);pollOnce()}};
-}
 /* ---------- 启动 ---------- */
 (function init(){
   initTheme();
