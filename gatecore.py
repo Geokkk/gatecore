@@ -903,7 +903,8 @@ def connect_node(cfg, target, cc_hint=""):
                              "since_ts": int(time.time()),
                              "exit": {"ip": info.get("query"), "cc": info.get("countryCode"),
                                       "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
-                                      "checked": time.strftime("%H:%M:%S")}}
+                                      "checked": time.strftime("%H:%M:%S"),
+                                      "checked_ts": int(time.time())}}
             st["fail_count"] = 0
             set_state(st)
             try:  # 经隧道实测时延只是记账，绝不能影响已成功的连接
@@ -1050,6 +1051,7 @@ def health_loop(cfg):
                 new_ex = {"ip": info.get("query"), "cc": info.get("countryCode"),
                           "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
                           "checked": time.strftime("%H:%M:%S"),
+                          "checked_ts": int(time.time()),
                           "web_ms": int((time.time() - t_h) * 1000)}
                 if old_ex.get("speed_mbps") is not None:
                     new_ex["speed_mbps"] = old_ex["speed_mbps"]
@@ -1212,6 +1214,8 @@ button:disabled{opacity:.55;cursor:wait}
 .livedot.hit{animation:livehit .7s ease-out}
 @keyframes livehit{0%{transform:scale(1)}35%{transform:scale(1.9)}100%{transform:scale(1)}}
 .livedot.poll{background:#f59e0b}
+.hbdot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#1db954;margin-right:6px;vertical-align:1px}
+.hbdot.hit{animation:livehit .7s ease-out}
 :root[data-theme=dark]{--bg1:#0a101d;--bg2:#0d1524;--card:#141e2e;--border:#263650;--text:#e8f0f8;--mut:#8fa6bb;--sub:#7d93a9;--input-bg:#0f1929;--input-bd:#2c4258;--chip-bg:#1b2c44;--chip-tx:#9cc4ee;--chip-g-bg:#12382a;--chip-g-tx:#4ade80;--row-bd:#1d2c44;--hover:#182740;--cur:#16324f;--pre-bg:#0f1929;--gray-btn:#1d2c44;--gray-tx:#c6d6e6;--rank-bg:#1b2c44;--badge-bg:#12382a;--badge-tx:#4ade80;--badge-dc-bg:#22314a;--badge-dc-tx:#9db2c8;--shadow:0 6px 24px rgba(0,0,0,.35);--menu-shadow:0 16px 40px rgba(0,0,0,.5)}
 :root[data-theme=light]{--bg1:#e9f1f8;--bg2:#f7fafc;--card:#fff;--border:#e3eaf1;--text:#0f1f2e;--mut:#8494a3;--sub:#71808e;--input-bg:#fbfcfe;--input-bd:#cfdae4;--chip-bg:#eef4fb;--chip-tx:#20507e;--chip-g-bg:#e7f7ee;--chip-g-tx:#14713c;--row-bd:#f0f4f8;--hover:#f6fafd;--cur:#eef7ff;--pre-bg:#f4f8fb;--gray-btn:#edf2f7;--gray-tx:#27435c;--rank-bg:#f2f6fa;--badge-bg:#e7f7ee;--badge-tx:#14713c;--badge-dc-bg:#eef1f5;--badge-dc-tx:#66788a;--shadow:0 6px 24px rgba(31,68,120,.06);--menu-shadow:0 16px 40px rgba(15,31,46,.18)}
 """
@@ -1282,19 +1286,20 @@ function renderStatus(d){
         +"<div class=ringnum style='color:"+scoreColor(sc)+"'>"+sc+"</div><div class=ringlab>质量分</div></div>";
     }
     window.__curSinceTs=cur.since_ts||null;
+    window.__checkedTs=ex.checked_ts||null;
     var dur=cur.since_ts?"<div><span>连接时长</span><b id=connDur>—</b></div>":"";
     box.innerHTML="<div class=card><div class=hero><div class=dot></div><div>"
       +"<div class=exitip id=exitIp title='点击复制出口 IP'>"+esc(ex.ip||"—")+"</div>"
       +"<div class=chips><span class='chip green'>已连接</span><span class=chip>"+flag(ex.cc||cur.cc)+" "+esc(ex.country||"")+"</span><span class=chip>"+esc(ex.isp||"")+"</span></div>"
       +"</div>"+ring+"<form method=post action='"+BASE+"/disconnect' style='margin-left:auto'><button class=red>断开</button></form></div>"
-      +"<div class=meta><div><span>经节点</span><b>"+esc(cur.ip||"")+"</b></div><div><span>节点归属</span><b>"+esc(cur.country||"")+"</b></div><div><span>连接自</span><b>"+esc(cur.since||"")+"</b></div>"+dur+"<div><span>最近验证</span><b>"+esc(ex.checked||"")+"</b></div><div><span>实测速度</span><b>"+speed+"</b></div><div><span>网页延时</span><b>"+web+"</b></div></div></div>";
+      +"<div class=meta><div><span>经节点</span><b>"+esc(cur.ip||"")+"</b></div><div><span>节点归属</span><b>"+esc(cur.country||"")+"</b></div><div><span>连接自</span><b>"+esc(cur.since||"")+"</b></div>"+dur+"<div><span>健康心跳</span><b><span class=hbdot id=hbDot></span><span id=hbAgo>"+esc(ex.checked||"")+"</span></b></div><div><span>实测速度</span><b>"+speed+"</b></div><div><span>网页延时</span><b>"+web+"</b></div></div></div>";
     var ipEl=$("#exitIp");
     if(ipEl)ipEl.addEventListener("click",function(){
       var t=ipEl.textContent;
       if(navigator.clipboard)navigator.clipboard.writeText(t).then(function(){toast("出口 IP 已复制")}).catch(function(){});
     });
   }else{
-    window.__curSinceTs=null;
+    window.__curSinceTs=null;window.__checkedTs=null;
     box.innerHTML="<div class=card><div class=hero><div class='dot off'></div><div>"
       +"<div class=exitip>未连接</div><div class=chips><span class=chip>出口未建立</span></div>"
       +"<div class=mut style='margin-top:8px'>从下方节点列表选一个连接，或按国家自动选最优。</div></div></div></div>";
@@ -1597,6 +1602,12 @@ setInterval(function(){
     function p(n){return (n<10?"0":"")+n}
     el.textContent=p(Math.floor(s/3600))+":"+p(Math.floor(s%3600/60))+":"+p(s%60);
   }
+  var hb=$("#hbAgo");
+  if(hb&&window.__checkedTs){
+    var ago=Math.max(0,Math.floor(Date.now()/1000)-window.__checkedTs);
+    hb.textContent=ago<5?"刚刚":(ago<60?ago+" 秒前":Math.floor(ago/60)+" 分 "+(ago%60)+" 秒前");
+    hb.style.color=ago>90?"#ef4444":"";
+  }
 },1000);
 
 /* ---------- 实时通道（SSE + 静默看门狗 + 轮询兜底） ---------- */
@@ -1652,6 +1663,9 @@ function applyData(d){
   if(seg("queue",d.queue))renderQueue(d);
   if(seg("stats",[d.stats,d.by_cc]))renderStats(d);
   if(seg("log",d.events))renderLog(d);
+  var cts=d.current&&d.current.exit?d.current.exit.checked_ts:null;
+  if(cts){var chg=window.__cts&&window.__cts!==cts;window.__cts=cts;
+    if(chg){var hd=$("#hbDot");if(hd){hd.classList.remove("hit");void hd.offsetWidth;hd.classList.add("hit")}}}
   window.__lastMetrics=d.metrics;drawChart(d.metrics);
 }
 function pollOnce(){fetch(BASE+"/api/status").then(function(r){return r.json()}).then(applyData).catch(function(){})}
