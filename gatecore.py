@@ -1206,6 +1206,12 @@ pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--mut);bor
 .exitip{cursor:pointer}
 button:disabled{opacity:.55;cursor:wait}
 #chartLat{touch-action:pan-y;cursor:crosshair}
+.livebadge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:400;color:var(--mut);vertical-align:middle;margin-left:6px}
+.livedot{width:8px;height:8px;border-radius:50%;background:#1db954;flex:none;animation:livepulse 1.8s ease-in-out infinite}
+@keyframes livepulse{0%,100%{box-shadow:0 0 0 0 rgba(29,185,84,.45)}55%{box-shadow:0 0 0 6px rgba(29,185,84,0)}}
+.livedot.hit{animation:livehit .7s ease-out}
+@keyframes livehit{0%{transform:scale(1)}35%{transform:scale(1.9)}100%{transform:scale(1)}}
+.livedot.poll{background:#f59e0b}
 :root[data-theme=dark]{--bg1:#0a101d;--bg2:#0d1524;--card:#141e2e;--border:#263650;--text:#e8f0f8;--mut:#8fa6bb;--sub:#7d93a9;--input-bg:#0f1929;--input-bd:#2c4258;--chip-bg:#1b2c44;--chip-tx:#9cc4ee;--chip-g-bg:#12382a;--chip-g-tx:#4ade80;--row-bd:#1d2c44;--hover:#182740;--cur:#16324f;--pre-bg:#0f1929;--gray-btn:#1d2c44;--gray-tx:#c6d6e6;--rank-bg:#1b2c44;--badge-bg:#12382a;--badge-tx:#4ade80;--badge-dc-bg:#22314a;--badge-dc-tx:#9db2c8;--shadow:0 6px 24px rgba(0,0,0,.35);--menu-shadow:0 16px 40px rgba(0,0,0,.5)}
 :root[data-theme=light]{--bg1:#e9f1f8;--bg2:#f7fafc;--card:#fff;--border:#e3eaf1;--text:#0f1f2e;--mut:#8494a3;--sub:#71808e;--input-bg:#fbfcfe;--input-bd:#cfdae4;--chip-bg:#eef4fb;--chip-tx:#20507e;--chip-g-bg:#e7f7ee;--chip-g-tx:#14713c;--row-bd:#f0f4f8;--hover:#f6fafd;--cur:#eef7ff;--pre-bg:#f4f8fb;--gray-btn:#edf2f7;--gray-tx:#27435c;--rank-bg:#f2f6fa;--badge-bg:#e7f7ee;--badge-tx:#14713c;--badge-dc-bg:#eef1f5;--badge-dc-tx:#66788a;--shadow:0 6px 24px rgba(31,68,120,.06);--menu-shadow:0 16px 40px rgba(15,31,46,.18)}
 """
@@ -1384,6 +1390,15 @@ function drawChart(m,scrubIdx){
   var latNow=$("#latNow"),latMeta=$("#latMeta"),cvL=$("#chartLat");
   if(cvL&&pts.length>=2){
     var last=pts[pts.length-1],vals=pts.map(function(x){return x.web_ms});
+    var bkey=(window.__transport||"sse")+"|"+(last.t||"");
+    if(window.__badgeKey!==bkey){
+      var isNew=window.__badgeKey&&window.__badgeKey.split("|")[1]!==(last.t||"");
+      window.__badgeKey=bkey;
+      var lt3=$("#liveTxt"),ld=$("#liveDot");
+      if(lt3)lt3.textContent=(window.__transport==="poll"?"轮询兜底":"实时")+" · 采样 30 秒 · 更新 "+(last.t||"");
+      if(ld){ld.classList.toggle("poll",window.__transport==="poll");
+        if(isNew){ld.classList.remove("hit");void ld.offsetWidth;ld.classList.add("hit")}}
+    }
     var max=Math.max.apply(null,vals),avg=Math.round(vals.reduce(function(a,b){return a+b},0)/vals.length);
     if(latNow){latNow.textContent=last.web_ms+" ms";latNow.style.color=latColor(last.web_ms)}
     if(latMeta)latMeta.textContent="近 "+Math.round(pts.length/2)+" 分钟 · 平均 "+avg+" ms · 最高 "+max+" ms";
@@ -1592,7 +1607,7 @@ function startStream(){
     var es=new EventSource(BASE+"/api/stream");
     window.__es=es;lastMsgAt=Date.now();
     es.onopen=function(){lastMsgAt=Date.now()};
-    es.onmessage=function(e){lastMsgAt=Date.now();stopPolling();try{applyData(JSON.parse(e.data))}catch(_){}};
+    es.onmessage=function(e){lastMsgAt=Date.now();window.__transport="sse";stopPolling();try{applyData(JSON.parse(e.data))}catch(_){}};
     es.onerror=function(){};
   }catch(_){startPolling(3000)}
 }
@@ -1603,7 +1618,7 @@ setInterval(function(){
   if(window.__es&&window.__es.readyState===2){window.__es=null;sseRetryAt=now+15000;startPolling(3000);pollOnce();return}
   if(window.__es&&now-lastMsgAt>18000){
     try{window.__es.close()}catch(_){}
-    window.__es=null;sseRetryAt=now+30000;startPolling(3000);pollOnce();return;
+    window.__es=null;window.__transport="poll";sseRetryAt=now+30000;startPolling(3000);pollOnce();return;
   }
   if(!window.__es&&now>=sseRetryAt&&sseRetryAt>0)startStream();
 },1000);
@@ -1939,7 +1954,7 @@ class Panel(BaseHTTPRequestHandler):
         log = "<div class=card><h2>事件</h2><pre>%s</pre></div>" % esc(ev)
         inner = ("<div id=loadbar></div><div class=wrap>" + top + "<div id=pgWrap></div>"
                  + "<div id=dynStatus>" + status + "</div>"
-                 + "<div id=chartCard class=card style='display:none'><h2>出口走势</h2>"
+                 + "<div id=chartCard class=card style='display:none'><h2>出口走势 <span class=livebadge><span class=livedot id=liveDot></span><span id=liveTxt>实时 · 采样 30 秒</span></span></h2>"
                  + "<div class=charthead><span>网页延时</span><b id=latNow>—</b><span class=mut id=latMeta></span></div><canvas id=chartLat style='width:100%'></canvas>"
                  + "<div class=charthead style='margin-top:14px'><span>实测速度</span><b id=spdNow>—</b><span class=mut id=spdMeta></span></div><canvas id=chartSpd style='width:100%'></canvas>"
                  + "<div id=ccBars></div><div class=note id=chartNote></div></div>"
