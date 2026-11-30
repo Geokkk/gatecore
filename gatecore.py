@@ -1317,8 +1317,9 @@ function renderQueue(d){
     else if(q.ok===null&&("ok" in q))live="<span class=mut>待确认</span>";
     else if("ok" in q&&q.ok===false)live="<span class=mut>无响应</span>";
     else live="<span class=mut>未探测</span>";
+    var sw=(!q.cur&&q.inpool)?"<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(q.ip)+"'><button class=sm>切换</button></form> ":"";
     return "<tr"+(q.cur?" class=cur":"")+"><td>"+role+"</td><td><b>"+esc(q.ip)+"</b></td><td>"+place+"</td><td>"+own+"</td><td>"+live+"</td>"
-      +"<td><form method=post action='"+BASE+"/fav'><input type=hidden name=ip value='"+esc(q.ip)+"'><button class='sm red'>移除</button></form></td></tr>";
+      +"<td>"+sw+"<form method=post action='"+BASE+"/fav'><input type=hidden name=ip value='"+esc(q.ip)+"'><button class='sm red'>移除</button></form></td></tr>";
   }).join("");
   box.innerHTML="<div class=card><h2>冷备队列（收藏驱动）</h2><div class=tblwrap><table class=plain><tr><th>顺位</th><th>IP</th><th>国家</th><th>归属</th><th>状态</th><th></th></tr>"+rows+"</table></div>"
     +"<div class=note>智能自动 / 固定国家模式下，主节点断开时按此队列顺序从收藏中顺延连接；收藏全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。状态每 5 分钟轻探刷新。</div></div>";
@@ -1907,8 +1908,9 @@ class Panel(BaseHTTPRequestHandler):
                 elif fs and fs.get("ok") is None: live = "<span class=mut>待确认</span>"
                 elif fs: live = "<span class=mut>无响应</span>"
                 else: live = "<span class=mut>未探测</span>"
-                qrows.append("<tr%s><td>%s</td><td><b>%s</b></td><td>%s</td><td>%s</td><td>%s</td><td><form method=post action='%s/fav'><input type=hidden name=ip value='%s'><button class='sm red'>移除</button></form></td></tr>" % (
-                    " class=cur" if cur and ip == cur.get("ip") else "", role, esc(ip), place, ownq, live, base, esc(ip)))
+                swq = "" if (cur and ip == cur.get("ip")) or not nd else ("<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form> " % (base, esc(ip)))
+                qrows.append("<tr%s><td>%s</td><td><b>%s</b></td><td>%s</td><td>%s</td><td>%s</td><td>%s<form method=post action='%s/fav'><input type=hidden name=ip value='%s'><button class='sm red'>移除</button></form></td></tr>" % (
+                    " class=cur" if cur and ip == cur.get("ip") else "", role, esc(ip), place, ownq, live, swq, base, esc(ip)))
             queue_card = """<div class=card><h2>冷备队列（收藏驱动）</h2>
             <div class=tblwrap><table class=plain><tr><th>顺位</th><th>IP</th><th>国家</th><th>归属</th><th>状态</th><th></th></tr>%s</table></div>
             <div class=note>智能自动 / 固定国家模式下，主节点断开时按此队列顺序从收藏中顺延连接；收藏全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。状态每 5 分钟轻探刷新。</div></div>""" % "".join(qrows)
@@ -1996,8 +1998,8 @@ class Panel(BaseHTTPRequestHandler):
             nodes = enrich(fetch_nodes())
             tgt = next((n for n in nodes if n["ip"] == ip), None)
             if tgt: bg(connect_node, cfg, tgt)
-            else:
-                self._done(base, api)
+            elif api: self._json({"ok": False, "error": "该节点已不在当前节点池中，无法切换"}, 400)
+            else: self._done(base, api)
         elif action == "/mode":
             st = get_state(); st["mode"] = val("mode") or "manual"; st["cc"] = val("cc").upper(); set_state(st)
             add_event("模式设为 %s（国家 %s）" % (st["mode"], st["cc"] or "-"))
