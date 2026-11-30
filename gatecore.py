@@ -109,7 +109,8 @@ def metrics_add(web_ms=None, speed_mbps=None):
         last = METRICS[-1] if METRICS else {}
         METRICS.append({"t": time.strftime("%H:%M:%S"),
                         "web_ms": web_ms if web_ms is not None else last.get("web_ms"),
-                        "speed_mbps": speed_mbps if speed_mbps is not None else last.get("speed_mbps")})
+                        "speed_mbps": speed_mbps if speed_mbps is not None else last.get("speed_mbps"),
+                        "sm": speed_mbps is not None})
         del METRICS[:-200]
 
 _NODES_CACHE = {"t": 0, "nodes": None}
@@ -1178,6 +1179,13 @@ pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--mut);bor
 .barnum{width:36px;text-align:right;flex:none;color:var(--mut);font-variant-numeric:tabular-nums}
 .loading{opacity:.45;pointer-events:none}
 .fadeout{transition:opacity .8s;opacity:0}
+.charthead{display:flex;align-items:baseline;gap:9px;margin-bottom:4px;flex-wrap:wrap}
+.charthead span:first-child{font-size:12px;color:var(--mut)}
+.charthead b{font-size:19px;font-variant-numeric:tabular-nums}
+.charthead .mut{font-size:11px}
+.barrow .cc{width:118px}
+.barfill{min-width:3px}
+@media(max-width:560px){.cname{display:none}.barrow .cc{width:62px}}
 """
 
 JS = """(function(){
@@ -1264,7 +1272,7 @@ function renderStats(d){
   if(bars&&d.by_cc&&d.by_cc.length){
     var max=d.by_cc[0].total||1;
     bars.innerHTML="<div class=note style='margin:12px 0 2px'>节点分布（按国家）</div>"+d.by_cc.map(function(a){
-      return "<div class=barrow><div class=cc>"+flag(a.cc)+" "+esc(a.cc)+" "+esc(a.name||"")+"</div><div class=bartrack><div class=barfill data-w='"+Math.round(a.total*100/max)+"%'></div></div><div class=barnum>"+a.total+"</div></div>";
+      return "<div class=barrow><div class=cc>"+flag(a.cc)+" <b>"+esc(a.cc)+"</b> <span class=cname>"+esc(a.name||"")+"</span></div><div class=bartrack><div class=barfill data-w='"+Math.round(a.total*100/max)+"%'></div></div><div class=barnum>"+a.total+"</div></div>";
     }).join("");
     setTimeout(function(){$$(".barfill",bars).forEach(function(b){b.style.width=b.getAttribute("data-w")})},60);
   }
@@ -1297,32 +1305,84 @@ function renderProgress(p){
     progTimer=setTimeout(function(){var f=$("#pgFinal");if(f){f.classList.add("fadeout");setTimeout(function(){w.innerHTML="";lastProgKey=""},850)}},8000);
   }
 }
-/* ---------- 走势图 ---------- */
+/* ---------- 走势图（双图：延时实时线 + 测速记录柱） ---------- */
+function fitCanvas(cv,hCss){
+  var dpr=window.devicePixelRatio||1;
+  var w=cv.clientWidth||cv.parentNode.clientWidth||320;
+  cv.style.height=hCss+"px";
+  cv.width=Math.round(w*dpr);cv.height=Math.round(hCss*dpr);
+  var ctx=cv.getContext("2d");ctx.setTransform(dpr,0,0,dpr,0,0);
+  return {ctx:ctx,W:w,H:hCss};
+}
+function latColor(v){return v<300?"#1db954":(v<800?"#f59e0b":"#ef4444")}
 function drawChart(m){
-  var card=$("#chartCard"),cv=$("#chart");if(!card||!cv)return;
+  var card=$("#chartCard");if(!card)return;
   if(!m||m.length<2){card.style.display="none";return}
   card.style.display="";
-  var ctx=cv.getContext("2d"),W=cv.width,H=cv.height;
-  ctx.clearRect(0,0,W,H);
-  function series(key,color){
-    var vals=m.map(function(x){return x[key]}).filter(function(v){return v!=null});
-    if(vals.length<2)return;
-    var max=Math.max.apply(null,vals)*1.15||1,min=0;
-    ctx.beginPath();
-    var pts=m.filter(function(x){return x[key]!=null});
-    pts.forEach(function(x,i){
-      var px=i/(pts.length-1)*(W-16)+8, py=H-14-((x[key]-min)/(max-min))*(H-28);
-      if(i)ctx.lineTo(px,py);else ctx.moveTo(px,py);
-    });
-    ctx.strokeStyle=color;ctx.lineWidth=2;ctx.stroke();
-  }
   var dark=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches;
-  series("speed_mbps","#0a84ff");
-  series("web_ms","#00b894");
-  var last=m[m.length-1];
+  var gridC=dark?"rgba(255,255,255,.08)":"rgba(15,31,46,.08)";
+  var txC=dark?"#8fa6bb":"#8494a3";
+  /* --- 网页延时：最近 60 个采样（30 秒/点）的平滑曲线 --- */
+  var pts=m.filter(function(x){return x.web_ms!=null}).slice(-60);
+  var latNow=$("#latNow"),latMeta=$("#latMeta"),cvL=$("#chartLat");
+  if(cvL&&pts.length>=2){
+    var last=pts[pts.length-1],vals=pts.map(function(x){return x.web_ms});
+    var max=Math.max.apply(null,vals),avg=Math.round(vals.reduce(function(a,b){return a+b},0)/vals.length);
+    if(latNow){latNow.textContent=last.web_ms+" ms";latNow.style.color=latColor(last.web_ms)}
+    if(latMeta)latMeta.textContent="近 "+Math.round(pts.length/2)+" 分钟 · 平均 "+avg+" ms · 最高 "+max+" ms";
+    var f=fitCanvas(cvL,96),ctx=f.ctx,W=f.W,H=f.H,padR=44,padB=14,plotW=W-padR,plotH=H-padB;
+    var top=Math.max(100,Math.ceil(max*1.2/100)*100);
+    ctx.font="10px sans-serif";ctx.fillStyle=txC;ctx.strokeStyle=gridC;ctx.lineWidth=1;
+    [0,0.5,1].forEach(function(fr){
+      var y=plotH*fr+0.5;
+      ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(plotW,y);ctx.stroke();
+      ctx.fillText(String(Math.round(top*(1-fr))),plotW+6,y+3);
+    });
+    function X(i){return i/(pts.length-1)*plotW}
+    function Y(v){return plotH-(v/top)*plotH}
+    var col=latColor(last.web_ms);
+    ctx.beginPath();
+    pts.forEach(function(p,i){var x=X(i),y=Y(p.web_ms);if(!i)ctx.moveTo(x,y);else{var px=X(i-1),py=Y(pts[i-1].web_ms);ctx.quadraticCurveTo(px,py,(px+x)/2,(py+y)/2)}});
+    ctx.strokeStyle=col;ctx.lineWidth=2;ctx.stroke();
+    ctx.lineTo(X(pts.length-1),plotH);ctx.lineTo(0,plotH);ctx.closePath();
+    ctx.globalAlpha=.13;ctx.fillStyle=col;ctx.fill();ctx.globalAlpha=1;
+    var lx=X(pts.length-1),ly=Y(last.web_ms),pr=3+1.6*Math.abs(Math.sin(Date.now()/450));
+    ctx.beginPath();ctx.arc(lx,ly,pr+3,0,7);ctx.globalAlpha=.25;ctx.fillStyle=col;ctx.fill();ctx.globalAlpha=1;
+    ctx.beginPath();ctx.arc(lx,ly,3.2,0,7);ctx.fillStyle=col;ctx.fill();
+    ctx.fillStyle=txC;ctx.fillText(pts[0].t||"",0,H-2);
+    var lt=last.t||"";ctx.fillText(lt,plotW-ctx.measureText(lt).width,H-2);
+  }
+  /* --- 实测速度：只画真实测速点（sm 标记），柱状 + 数值 --- */
+  var spd=m.filter(function(x){return x.sm&&x.speed_mbps!=null}).slice(-10);
+  var spdNow=$("#spdNow"),spdMeta=$("#spdMeta"),cvS=$("#chartSpd");
+  if(spdNow){
+    if(spd.length){var sl=spd[spd.length-1];spdNow.textContent=sl.speed_mbps+" Mbps";spdNow.style.color="#0a84ff";
+      if(spdMeta)spdMeta.textContent="最近测速 "+(sl.t||"")+" · 共 "+spd.length+" 次（每 10 分钟一次）";}
+    else{spdNow.textContent="—";if(spdMeta)spdMeta.textContent="等待首次测速（每 10 分钟一次）";}
+  }
+  if(cvS&&spd.length){
+    var f2=fitCanvas(cvS,84),c2=f2.ctx,W2=f2.W,H2=f2.H,padB2=14,plotH2=H2-padB2;
+    var smax=Math.max.apply(null,spd.map(function(x){return x.speed_mbps}))*1.25||1;
+    var bw=Math.min(46,(W2/spd.length)*0.52),gap=W2/spd.length;
+    c2.font="10px sans-serif";
+    spd.forEach(function(p,i){
+      var cx=gap*i+gap/2,bh=Math.max(3,(p.speed_mbps/smax)*plotH2),x0=cx-bw/2,y0=plotH2-bh;
+      var gr=c2.createLinearGradient(0,y0,0,plotH2);gr.addColorStop(0,"#0a84ff");gr.addColorStop(1,"#00b894");
+      c2.fillStyle=gr;
+      c2.beginPath();
+      if(c2.roundRect)c2.roundRect(x0,y0,bw,bh,[4,4,0,0]);else c2.rect(x0,y0,bw,bh);
+      c2.fill();
+      c2.fillStyle=dark?"#e8f0f8":"#0f1f2e";c2.textAlign="center";
+      c2.fillText(String(p.speed_mbps),cx,y0-4);
+      c2.fillStyle=txC;c2.fillText((p.t||"").slice(0,5),cx,H2-2);
+      c2.textAlign="left";
+    });
+  }
   var note=$("#chartNote");
-  if(note)note.innerHTML="最近 "+m.length+" 个采样点 · <span style='color:#0a84ff'>■</span> 实测速度 "+(last.speed_mbps!=null?last.speed_mbps+" Mbps":"—")+" · <span style='color:#00b894'>■</span> 网页延时 "+(last.web_ms!=null?last.web_ms+" ms":"—")+"（健康检查每 30 秒、测速每 10 分钟采样，重启后重新累计）"+(dark?"":"");
+  if(note)note.textContent="延时每 30 秒采样（健康检查实测），速度每 10 分钟实测一次；曲线只画真实采样，不插值。重启后重新累计。";
 }
+setInterval(function(){if(window.__lastMetrics)drawChart(window.__lastMetrics)},900);
+
 /* ---------- 节点虚拟列表 ---------- */
 var F={cc:"",res:false,fav:false,alive:false},NODES=[],NTOTAL=0,NRES=0,ROW_H=45;
 function nodeCell(n){
@@ -1386,7 +1446,7 @@ function applyData(d){
   renderQueue(d);
   renderStats(d);
   renderLog(d);
-  drawChart(d.metrics);
+  window.__lastMetrics=d.metrics;drawChart(d.metrics);
 }
 function pollOnce(){fetch(BASE+"/api/status").then(function(r){return r.json()}).then(applyData).catch(function(){})}
 var es=null,esFails=0;
@@ -1683,7 +1743,10 @@ class Panel(BaseHTTPRequestHandler):
         log = "<div class=card><h2>事件</h2><pre>%s</pre></div>" % esc(ev)
         inner = ("<div class=wrap>" + top + "<div id=pgWrap></div>"
                  + "<div id=dynStatus>" + status + "</div>"
-                 + "<div id=chartCard class=card style='display:none'><h2>出口走势（速度 / 网页延时）</h2><canvas id=chart width=900 height=180 style='width:100%;height:180px'></canvas><div id=ccBars></div><div class=note id=chartNote></div></div>"
+                 + "<div id=chartCard class=card style='display:none'><h2>出口走势</h2>"
+                 + "<div class=charthead><span>网页延时</span><b id=latNow>—</b><span class=mut id=latMeta></span></div><canvas id=chartLat style='width:100%'></canvas>"
+                 + "<div class=charthead style='margin-top:14px'><span>实测速度</span><b id=spdNow>—</b><span class=mut id=spdMeta></span></div><canvas id=chartSpd style='width:100%'></canvas>"
+                 + "<div id=ccBars></div><div class=note id=chartNote></div></div>"
                  + "<div id=dynQueue>" + queue_card + "</div>"
                  + "<div id=dynStats>" + stats + "</div>"
                  + err_html + ctrl + watch_card
