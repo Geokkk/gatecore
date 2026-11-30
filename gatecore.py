@@ -1216,6 +1216,8 @@ button:disabled{opacity:.55;cursor:wait}
 .livedot.poll{background:#f59e0b}
 .hbdot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#1db954;margin-right:6px;vertical-align:1px}
 .hbdot.hit{animation:livehit .7s ease-out}
+.vrow .acts{display:flex;gap:6px;align-items:center;white-space:nowrap}
+.vrow .acts form{flex:none}
 :root[data-theme=dark]{--bg1:#0a101d;--bg2:#0d1524;--card:#141e2e;--border:#263650;--text:#e8f0f8;--mut:#8fa6bb;--sub:#7d93a9;--input-bg:#0f1929;--input-bd:#2c4258;--chip-bg:#1b2c44;--chip-tx:#9cc4ee;--chip-g-bg:#12382a;--chip-g-tx:#4ade80;--row-bd:#1d2c44;--hover:#182740;--cur:#16324f;--pre-bg:#0f1929;--gray-btn:#1d2c44;--gray-tx:#c6d6e6;--rank-bg:#1b2c44;--badge-bg:#12382a;--badge-tx:#4ade80;--badge-dc-bg:#22314a;--badge-dc-tx:#9db2c8;--shadow:0 6px 24px rgba(0,0,0,.35);--menu-shadow:0 16px 40px rgba(0,0,0,.5)}
 :root[data-theme=light]{--bg1:#e9f1f8;--bg2:#f7fafc;--card:#fff;--border:#e3eaf1;--text:#0f1f2e;--mut:#8494a3;--sub:#71808e;--input-bg:#fbfcfe;--input-bd:#cfdae4;--chip-bg:#eef4fb;--chip-tx:#20507e;--chip-g-bg:#e7f7ee;--chip-g-tx:#14713c;--row-bd:#f0f4f8;--hover:#f6fafd;--cur:#eef7ff;--pre-bg:#f4f8fb;--gray-btn:#edf2f7;--gray-tx:#27435c;--rank-bg:#f2f6fa;--badge-bg:#e7f7ee;--badge-tx:#14713c;--badge-dc-bg:#eef1f5;--badge-dc-tx:#66788a;--shadow:0 6px 24px rgba(31,68,120,.06);--menu-shadow:0 16px 40px rgba(15,31,46,.18)}
 """
@@ -1511,7 +1513,7 @@ function rowHtml(n){
     +"<div>"+esc(n.sessions)+"</div>"
     +"<div>"+nodeCell(n)+"</div>"
     +"<div><span class=rank>"+esc(n.rank)+"</span></div>"
-    +"<div>"+now+"<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(n.ip)+"'><button class=sm>切换</button></form> "
+    +"<div class=acts>"+now+(n.cur?"":"<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(n.ip)+"'><button class=sm>切换</button></form>")
     +"<form method=post action='"+BASE+"/fav'><input type=hidden name=ip value='"+esc(n.ip)+"'><button class='sm favb'>"+(n.fav?"★":"☆")+"</button></form></div>";
 }
 function applyNS(){
@@ -1946,11 +1948,12 @@ class Panel(BaseHTTPRequestHandler):
                 cell = "<span class=mut>不可达</span>"
             else:
                 cell = "%s / %s" % (ms, rate)
+            swform = "" if is_cur else ("<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form> " % (base, esc(n["ip"])))
             rows.append("<tr%s><td>%s<b>%s</b></td><td>%s %s</td><td>%s</td><td>%s</td><td>%s ms</td><td>%s Mbps</td><td>%s</td><td>%s</td><td><span class=rank>%s</span></td>"
-                        "<td>%s<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form> <form method=post action='%s/fav'><input type=hidden name=ip value='%s'><button class='sm favb'>%s</button></form></td></tr>" % (
+                        "<td>%s%s<form method=post action='%s/fav'><input type=hidden name=ip value='%s'><button class='sm favb'>%s</button></form></td></tr>" % (
                 " class=cur" if is_cur else "", dot,
                 esc(n["ip"]), flag(n["cc"]), esc(n["cc"]), own, esc(n.get("proto", "")), n["ping"], round(n["speed"] / 1e6),
-                n["sessions"], cell, n["rank"], now, base, esc(n["ip"]), base, esc(n["ip"]), "★" if n["ip"] in favset else "☆"))
+                n["sessions"], cell, n["rank"], now, swform, base, esc(n["ip"]), "★" if n["ip"] in favset else "☆"))
         auto_btn = ""
         if cc:
             auto_btn = "<form method=post action='%s/auto'><input type=hidden name=cc value='%s'><button>连 %s 最优</button></form>" % (base, esc(cc), esc(cc))
