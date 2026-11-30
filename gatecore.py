@@ -1245,7 +1245,7 @@ document.addEventListener("submit",function(e){
     setTimeout(function(){btn.disabled=false;btn.textContent=oldT},4000);}
   apiPost(path,fields).then(function(r){
     if(r&&r.ok===false){toast(r.error||"操作失败",true);showBar(false)}
-    else{if(path!=="/switch"&&path!=="/auto")toast((ACTNAME[path]||"操作")+"已提交");if(path==="/fav")loadNodes();if(path==="/account_panel"){var m=$("#userMenu");if(m)m.classList.remove("open")}}
+    else{if(path!=="/switch"&&path!=="/auto")toast((ACTNAME[path]||"操作")+"已提交");if(path==="/fav")loadNodes();if(path==="/switch"||path==="/auto"||path==="/disconnect")burstPoll();if(path==="/account_panel"){var m=$("#userMenu");if(m)m.classList.remove("open")}}
   }).catch(function(){toast("请求失败，请检查网络",true);showBar(false)});
 });
 /* ---------- 状态渲染 ---------- */
@@ -1584,7 +1584,44 @@ setInterval(function(){
   }
 },1000);
 
-/* ---------- 实时通道 ---------- */
+/* ---------- 实时通道（SSE + 静默看门狗 + 轮询兜底） ---------- */
+var lastMsgAt=0,pollTimer=null,sseRetryAt=0;
+function startStream(){
+  if(!("EventSource" in window)){startPolling(3000);return}
+  try{
+    var es=new EventSource(BASE+"/api/stream");
+    window.__es=es;lastMsgAt=Date.now();
+    es.onopen=function(){lastMsgAt=Date.now()};
+    es.onmessage=function(e){lastMsgAt=Date.now();stopPolling();try{applyData(JSON.parse(e.data))}catch(_){}};
+    es.onerror=function(){};
+  }catch(_){startPolling(3000)}
+}
+function startPolling(ms){if(!pollTimer)pollTimer=setInterval(pollOnce,ms)}
+function stopPolling(){if(pollTimer){clearInterval(pollTimer);pollTimer=null}}
+setInterval(function(){
+  var now=Date.now();
+  if(window.__es&&window.__es.readyState===2){window.__es=null;sseRetryAt=now+15000;startPolling(3000);pollOnce();return}
+  if(window.__es&&now-lastMsgAt>18000){
+    try{window.__es.close()}catch(_){}
+    window.__es=null;sseRetryAt=now+30000;startPolling(3000);pollOnce();return;
+  }
+  if(!window.__es&&now>=sseRetryAt&&sseRetryAt>0)startStream();
+},1000);
+document.addEventListener("visibilitychange",function(){
+  if(!document.hidden){pollOnce();lastMsgAt=Date.now()}
+});
+function pollOnce(){
+  fetch(BASE+"/api/status").then(function(r){return r.json()}).then(function(d){applyData(d)}).catch(function(){});
+}
+function burstPoll(){
+  var n=0;
+  var t=setInterval(function(){
+    n++;pollOnce();
+    var p=window.__prevProg;
+    if((p&&!p.active&&n>2)||n>30)clearInterval(t);
+  },1200);
+}
+
 function applyData(d){
   if(!d)return;
   var pp=window.__prevProg||{active:false,step:"idle"};
@@ -1693,14 +1730,18 @@ class Panel(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         last = None
+        last_push = 0.0
         while True:
             try:
                 payload = json.dumps(status_payload(), ensure_ascii=False, sort_keys=True)
-                if payload != last:
+                now = time.time()
+                if payload != last or now - last_push >= 12:
                     self.wfile.write(("data: " + payload + "\n\n").encode("utf-8"))
                     last = payload
+                    last_push = now
                 else:
                     self.wfile.write(b": hb\n\n")
                 self.wfile.flush()
