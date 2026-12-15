@@ -11,7 +11,8 @@ gatecore — 自研 VPN Gate 家宽出口核心 v1（纯 Python 标准库，零�
 设计原则：全源码可审计；状态全在 DATA_DIR 的 JSON 文件里；不碰系统其它服务。
 运行：sudo python3 gatecore.py serve   （tun 与 SO_BINDTODEVICE 需要 root）
 """
-import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
+import base64, bisect, csv, hashlib, io, ipaddress, json, math, os, random, re
+from array import array
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -130,7 +131,7 @@ def node_payload(n, hist, prb, favset, cur):
             "speed": round((n.get("speed") or 0) / 1e6), "sessions": n.get("sessions"),
             "rank": n.get("rank"), "ms": e.get("ms"),
             "rate": (round(e["ok"] * 100 / tot) if tot else None),
-            "probe_ok": pe.get("ok"), "probe_ms": pe.get("ms"),
+            "probe_ok": pe.get("ok"), "probe_ms": pe.get("ms"), "purity": n.get("purity"),
             "fav": n["ip"] in favset, "cur": bool(cur) and n["ip"] == cur.get("ip")}
 
 def status_payload():
@@ -146,9 +147,11 @@ def status_payload():
         a = by_cc.setdefault(n["cc"], {"cc": n["cc"], "name": n.get("country", ""), "total": 0, "res": 0})
         a["total"] += 1
         if n.get("residential") is True: a["res"] += 1
+    pvals = [n["purity"] for n in nodes if n.get("purity") is not None]
     stats = {"total": len(nodes), "res": sum(1 for n in nodes if n.get("residential") is True),
              "countries": len(by_cc), "watch": len(st.get("watch", [])),
-             "alive": alive, "probed": len(prb)}
+             "alive": alive, "probed": len(prb),
+             "purity_avg": (round(sum(pvals) / len(pvals)) if pvals else None)}
     fstat = st.get("fav_status", {})
     queue = []
     pos = 0
@@ -159,12 +162,20 @@ def status_payload():
         queue.append({"ip": ip, "cur": is_cur, "pos": 0 if is_cur else pos,
                       "cc": nd["cc"] if nd else None,
                       "isp": ((nd.get("isp") or "")[:16] if nd else None), "inpool": bool(nd),
+                      "purity": nd.get("purity") if nd else None,
                       "ok": fs.get("ok"), "ms": fs.get("ms")})
     with METRICS_LOCK: metrics = list(METRICS[-60:])
+    purity_detail = None
+    if cur:
+        ex_ip = (cur.get("exit") or {}).get("ip") or cur.get("ip")
+        nd_cur = by_ip.get(cur.get("ip"))
+        sc, ded, grade = purity_of(ex_ip, nd_cur.get("residential") if nd_cur else None)
+        purity_detail = {"score": sc, "grade": grade, "ded": ded,
+                         "lists_ts": _PURITY["fetched_ts"] or None}
     return {"mode": st.get("mode", "manual"), "cc": st.get("cc", ""), "current": cur,
             "progress": dict(PROGRESS), "stats": stats,
             "by_cc": sorted(by_cc.values(), key=lambda a: -a["total"])[:8],
-            "queue": queue, "events": (st.get("events", [])[-15:])[::-1], "metrics": metrics}
+            "queue": queue, "purity": purity_detail, "events": (st.get("events", [])[-15:])[::-1], "metrics": metrics}
 
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
@@ -321,6 +332,7 @@ def classify_nodes(nodes):
             n["residential"], n["cls_reason"] = True, "志愿者个人设备"
         else:
             n["residential"], n["cls_reason"] = None, "信号不足"
+    purity_attach(nodes)
     sync_residential(nodes)
     return nodes
 
@@ -341,6 +353,220 @@ def sync_residential(nodes):
     save_json(p("residential.json"), {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
                                       "count": len(res), "nodes": res})
     return res
+
+# ---------------------------------------------------------------- IP 纯净度质检
+# 模型参考公开透明的 IP 质检口径（黑名单命中 / 同 /24 邻居污染 / 网络类型，
+# 带硬上限封顶，证据不足不出分），但分数由 gatecore 按下方常数自算，
+# 与任何第三方检测站的数字不保证一致。名单运行时从公开源下载到 DATA/purity/
+# 缓存（不随仓库分发）：ipsum（stamparm 聚合黑名单，带命中源计数）、
+# Spamhaus DROP（高危网段）、Tor 出口列表。bitwire 聚合表有 340 万条且
+# 数据为 CC BY-NC-SA，体积与许可都不适合 1 GB 小机，故不接入。
+# 内存形态：排序 uint32 数组 + 二分查找，三份名单合计约 2 MB。
+PURITY_SOURCES = [
+    ("ipsum.txt", "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt"),
+    ("drop.txt", "https://www.spamhaus.org/drop/drop.txt"),
+    ("tor.txt", "https://check.torproject.org/torbulkexitlist"),
+]
+PURITY_TTL = 86400          # 名单每日刷新
+PURITY_STALE = 7 * 86400    # 超过 7 天未更新视为证据不足，不出分
+_PURITY = {"ready": False, "fetched_ts": 0, "ipsum_ips": None, "ipsum_cnt": None,
+           "net24_keys": None, "net24_cnt": None, "drop_lo": None, "drop_hi": None,
+           "tor_ips": None}
+_PURITY_LOCK = threading.Lock()
+
+def _ip2int(ip):
+    try:
+        a, b, c, d = ip.split(".")
+        return (int(a) << 24) | (int(b) << 16) | (int(c) << 8) | int(d)
+    except Exception:
+        return None
+
+def _purity_dir():
+    d = p("purity")
+    try: os.makedirs(d, exist_ok=True)
+    except Exception: pass
+    return d
+
+def _parse_purity_texts(ipsum_text, drop_text, tor_text):
+    """把三份名单文本解析成紧凑数组结构；纯函数，供逻辑测试直接驱动。"""
+    pairs = []
+    net24 = {}
+    for line in ipsum_text.splitlines():
+        if not line or line.startswith("#"): continue
+        parts = line.split()
+        if len(parts) < 2: continue
+        v = _ip2int(parts[0])
+        if v is None: continue
+        try: cnt = int(parts[1])
+        except Exception: continue
+        pairs.append((v, min(cnt, 255)))
+        k = v >> 8
+        net24[k] = net24.get(k, 0) + 1
+    pairs.sort()
+    ipsum_ips = array("I", [x[0] for x in pairs])
+    ipsum_cnt = array("B", [x[1] for x in pairs])
+    keys = sorted(net24)
+    net24_keys = array("I", keys)
+    net24_cnt = array("H", [min(net24[k], 65535) for k in keys])
+    drop = []
+    for line in drop_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(";"): continue
+        net = line.split(";")[0].strip()
+        try:
+            n = ipaddress.ip_network(net)
+            if n.version == 4:
+                drop.append((int(n.network_address), int(n.broadcast_address)))
+        except Exception: continue
+    drop.sort()
+    drop_lo = array("I", [x[0] for x in drop])
+    drop_hi = array("I", [x[1] for x in drop])
+    tor = sorted(v for v in (_ip2int(l.strip()) for l in tor_text.splitlines()) if v is not None)
+    return {"ipsum_ips": ipsum_ips, "ipsum_cnt": ipsum_cnt,
+            "net24_keys": net24_keys, "net24_cnt": net24_cnt,
+            "drop_lo": drop_lo, "drop_hi": drop_hi, "tor_ips": array("I", tor)}
+
+def _purity_load_disk():
+    """从 DATA/purity/ 缓存解析名单进内存；无缓存返回 False。绝不联网。"""
+    d = _purity_dir()
+    meta = load_json(os.path.join(d, "meta.json"), {})
+    texts = {}
+    for name, _url in PURITY_SOURCES:
+        try:
+            with open(os.path.join(d, name), "r", encoding="utf-8", errors="replace") as f:
+                texts[name] = f.read()
+        except Exception:
+            texts[name] = ""
+    if not texts["ipsum.txt"] or not texts["drop.txt"]:
+        return False
+    parsed = _parse_purity_texts(texts["ipsum.txt"], texts["drop.txt"], texts["tor.txt"])
+    with _PURITY_LOCK:
+        _PURITY.update(parsed)
+        _PURITY["fetched_ts"] = int(meta.get("fetched_ts") or 0)
+        _PURITY["ready"] = len(parsed["ipsum_ips"]) > 1000
+    return _PURITY["ready"]
+
+def purity_refresh():
+    """下载三份名单刷新缓存（ipsum/drop 必须成功，tor 可缺）。失败保留旧缓存。"""
+    d = _purity_dir()
+    got = {}
+    for name, url in PURITY_SOURCES:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "gatecore/1.0"})
+            raw = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
+            if len(raw) < 200: raise RuntimeError("名单过小")
+            got[name] = raw
+        except Exception as ex:
+            print("[purity] 名单下载失败 %s: %s" % (name, ex), flush=True)
+    if "ipsum.txt" not in got or "drop.txt" not in got:
+        return False
+    for name, raw in got.items():
+        tmp = os.path.join(d, name + ".tmp.%d" % os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f: f.write(raw)
+        os.replace(tmp, os.path.join(d, name))
+    save_json(os.path.join(d, "meta.json"), {"fetched_ts": int(time.time())})
+    ok = _purity_load_disk()
+    if ok:
+        print("[purity] 名单已刷新：ipsum %d 条，DROP %d 段，Tor %d 个" % (
+            len(_PURITY["ipsum_ips"]), len(_PURITY["drop_lo"]), len(_PURITY["tor_ips"])), flush=True)
+    return ok
+
+def ensure_purity():
+    """确保名单已进内存（只读磁盘缓存，绝不阻塞连接路径去联网下载）。"""
+    if _PURITY["ready"]: return True
+    with _PURITY_LOCK:
+        if _PURITY["ready"]: return True
+    try: return _purity_load_disk()
+    except Exception: return False
+
+def purity_loop():
+    """后台维护名单：启动时无缓存或过期则下载，之后每日刷新。"""
+    time.sleep(15)
+    while True:
+        try:
+            ensure_purity()
+            if not _PURITY["ready"] or time.time() - _PURITY["fetched_ts"] > PURITY_TTL:
+                purity_refresh()
+        except Exception as ex:
+            print("[purity] error:", ex, flush=True)
+        time.sleep(6 * 3600)
+
+def _in_sorted(arr, v):
+    i = bisect.bisect_left(arr, v)
+    return i if i < len(arr) and arr[i] == v else -1
+
+def purity_grade(score):
+    if score is None: return None
+    for lo, name in ((90, "极度纯净"), (80, "纯净"), (65, "中性"),
+                     (50, "偏杂"), (30, "风险偏高")):
+        if score >= lo: return name
+    return "极高风险"
+
+def purity_of(ip, residential=None):
+    """给单个 IP 打纯净度分。返回 (score|None, 扣分账单 list, grade|None)。
+    名单缺失或过期超过 7 天 → 证据不足，不出分（不把没查到包装成满分）。"""
+    if not ensure_purity() or time.time() - _PURITY["fetched_ts"] > PURITY_STALE:
+        return (None, ["黑名单数据缺失或过期，证据不足"], None)
+    v = _ip2int(ip or "")
+    if v is None:
+        return (None, ["非 IPv4 地址，未评分"], None)
+    ded = []
+    score = 100
+    cap = 100
+    hit = False
+    # Spamhaus DROP：高危网段，硬封顶
+    lo, hi = _PURITY["drop_lo"], _PURITY["drop_hi"]
+    i = bisect.bisect_right(lo, v) - 1
+    if i >= 0 and lo[i] <= v <= hi[i]:
+        cap = min(cap, 10); hit = True; ded.append("命中 Spamhaus DROP 高危网段，封顶 10")
+    # Tor 出口
+    if _in_sorted(_PURITY["tor_ips"], v) >= 0:
+        cap = min(cap, 25); hit = True; ded.append("Tor 出口节点，封顶 25")
+    # ipsum 黑名单命中（按命中源计数分档）
+    self_hit = 0
+    j = _in_sorted(_PURITY["ipsum_ips"], v)
+    if j >= 0:
+        self_hit = 1; hit = True
+        c = _PURITY["ipsum_cnt"][j]
+        if c >= 5:
+            score -= 55; cap = min(cap, 35); ded.append("黑名单命中（%d 个源），-55 且封顶 35" % c)
+        elif c >= 3:
+            score -= 40; ded.append("黑名单命中（%d 个源），-40" % c)
+        else:
+            score -= 25; ded.append("黑名单命中（%d 个源），-25" % c)
+    # 同 /24 邻居污染
+    nb = 0
+    k = _in_sorted(_PURITY["net24_keys"], v >> 8)
+    if k >= 0: nb = max(0, _PURITY["net24_cnt"][k] - self_hit)
+    if nb >= 1: hit = True
+    if nb >= 50:
+        score -= 25; cap = min(cap, 50); ded.append("同 /24 网段 %d 个黑名单邻居，-25 且封顶 50" % nb)
+    elif nb >= 10:
+        score -= 15; cap = min(cap, 75); ded.append("同 /24 网段 %d 个黑名单邻居，-15 且封顶 75" % nb)
+    elif nb >= 3:
+        score -= 8; ded.append("同 /24 网段 %d 个黑名单邻居，-8" % nb)
+    elif nb >= 1:
+        score -= 3; ded.append("同 /24 网段 %d 个黑名单邻居，-3" % nb)
+    # 网络类型（复用家宽分类结论）
+    if residential is True:
+        ded.append("家宽归属，不扣分")
+    elif residential is False:
+        score -= 15; ded.append("机房/项目归属，-15")
+    else:
+        score -= 4; ded.append("归属未确认家宽，-4")
+    if not hit:
+        ded.insert(0, "公开黑名单与同网段邻居均无命中")
+    final = max(0, min(cap, score))
+    return (final, ded, purity_grade(final))
+
+def purity_attach(nodes):
+    """给全池节点挂 purity 分（无名单时为 None）。1200 次二分查找，开销可忽略。"""
+    if not ensure_purity() or time.time() - _PURITY["fetched_ts"] > PURITY_STALE:
+        for n in nodes: n["purity"] = None
+        return nodes
+    for n in nodes:
+        n["purity"] = purity_of(n["ip"], n.get("residential"))[0]
+    return nodes
 
 # ---------------------------------------------------------------- history & ranking
 def get_history(): return load_json(p("history.json"), {})
@@ -367,6 +593,8 @@ def rank_score(n, hist):
     if PREFER_RES:
         if n.get("residential") is True: s += 70
         elif n.get("residential") is False: s -= 50
+    pv = n.get("purity")
+    if pv is not None: s += max(-20.0, min(8.0, (pv - 80) * 0.4))  # 纯净度：同档微调，不压可达性与家宽优先
     if str(n.get("proto", "")).startswith("udp"): s += 15  # UDP 节点免 TCP-over-TCP 闷死
     e = hist.get(node_key(n))
     if e:
@@ -1105,7 +1333,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC
 .card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px 20px;margin:0 0 14px;box-shadow:var(--shadow);animation:cardin .3s ease}
 @keyframes cardin{from{opacity:.4}to{opacity:1}}
 .card h2{font-size:14px;margin:0 0 12px;color:var(--text);letter-spacing:.3px}
-.hero{display:flex;gap:13px;align-items:flex-start}
+.hero{display:flex;gap:13px;align-items:flex-start;flex-wrap:wrap}
 .dot{flex:none;width:12px;height:12px;border-radius:50%;background:#1db954;box-shadow:0 0 0 5px rgba(29,185,84,.16);margin-top:9px;animation:breathe 2.4s ease-in-out infinite}
 @keyframes breathe{0%,100%{box-shadow:0 0 0 4px rgba(29,185,84,.18)}50%{box-shadow:0 0 0 8px rgba(29,185,84,.05)}}
 .dot.off{background:#c3ced8;box-shadow:0 0 0 5px rgba(160,175,190,.18);animation:none}
@@ -1145,6 +1373,10 @@ tr.cur td{background:var(--cur)}
 .badge.dc{background:var(--badge-dc-bg);color:var(--badge-dc-tx)}
 .badge.now{background:#0a84ff;color:#fff;margin-right:6px}
 .rank{display:inline-block;min-width:30px;text-align:center;background:var(--rank-bg);border-radius:8px;padding:2px 6px;font-weight:600;color:var(--chip-tx)}
+.pur{display:inline-block;min-width:30px;text-align:center;border-radius:8px;padding:2px 6px;font-weight:600}
+.pur-g{background:var(--badge-bg);color:var(--badge-tx)}
+.pur-m{background:#fdf3e0;color:#9a6a00}
+.pur-b{background:#fdecea;color:#b3261e}
 .mut{color:var(--mut);font-size:12px}
 .note{color:var(--mut);font-size:12px;line-height:1.65;margin-top:10px}
 pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--mut);border-radius:12px;padding:12px 14px;font-size:12px;line-height:1.7;overflow:auto;max-height:200px;margin:0}
@@ -1167,7 +1399,7 @@ pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--mut);bor
 .toast.err{background:#a33327;color:#fff}
 .vwrap{overflow-x:auto}
 .vinner{min-width:780px}
-.vhead,.vrow{display:grid;grid-template-columns:172px 74px 150px 52px 76px 70px 52px 128px 52px 128px;gap:0;align-items:center}
+.vhead,.vrow{display:grid;grid-template-columns:172px 74px 118px 52px 76px 70px 52px 120px 52px 52px 128px;gap:0;align-items:center}
 .vhead{color:var(--mut);font-weight:600;font-size:11px;padding:6px 8px;border-bottom:1px solid var(--border)}
 .vscroll{height:520px;overflow-y:auto;position:relative;outline:none}
 .vspacer{position:relative;width:100%}
@@ -1287,14 +1519,24 @@ function renderStatus(d){
         +"<circle class=ringfg cx=32 cy=32 r=26 stroke='"+scoreColor(sc)+"' stroke-dasharray='"+circ.toFixed(1)+"' stroke-dashoffset='"+off.toFixed(1)+"'></circle></svg>"
         +"<div class=ringnum style='color:"+scoreColor(sc)+"'>"+sc+"</div><div class=ringlab>质量分</div></div>";
     }
+    var pu=d.purity||{},pring="";
+    if(pu.score!=null){
+      var circ2=2*Math.PI*26,off2=circ2*(1-pu.score/100);
+      pring="<div class=ringwrap title='"+esc((pu.ded||[]).join("；"))+"'><svg class=ring width=64 height=64><circle class=ringbg cx=32 cy=32 r=26></circle>"
+        +"<circle class=ringfg cx=32 cy=32 r=26 stroke='"+scoreColor(pu.score)+"' stroke-dasharray='"+circ2.toFixed(1)+"' stroke-dashoffset='"+off2.toFixed(1)+"'></circle></svg>"
+        +"<div class=ringnum style='color:"+scoreColor(pu.score)+"'>"+pu.score+"</div><div class=ringlab>纯净度</div></div>";
+    }
     window.__curSinceTs=cur.since_ts||null;
     window.__checkedTs=ex.checked_ts||null;
     var dur=cur.since_ts?"<div><span>连接时长</span><b id=connDur>—</b></div>":"";
     box.innerHTML="<div class=card><div class=hero><div class=dot></div><div>"
       +"<div class=exitip id=exitIp title='点击复制出口 IP'>"+esc(ex.ip||"—")+"</div>"
       +"<div class=chips><span class='chip green'>已连接</span><span class=chip>"+flag(ex.cc||cur.cc)+" "+esc(ex.country||"")+"</span><span class=chip>"+esc(ex.isp||"")+"</span></div>"
-      +"</div>"+ring+"<form method=post action='"+BASE+"/disconnect' style='margin-left:auto'><button class=red>断开</button></form></div>"
-      +"<div class=meta><div><span>经节点</span><b>"+esc(cur.ip||"")+"</b></div><div><span>节点归属</span><b>"+esc(cur.country||"")+"</b></div><div><span>连接自</span><b>"+esc(cur.since||"")+"</b></div>"+dur+"<div><span>健康心跳</span><b><span class=hbdot id=hbDot></span><span id=hbAgo>"+esc(ex.checked||"")+"</span></b></div><div><span>实测速度</span><b>"+speed+"</b></div><div><span>网页延时</span><b>"+web+"</b></div></div></div>";
+      +"</div>"+ring+pring+"<form method=post action='"+BASE+"/disconnect' style='margin-left:auto'><button class=red>断开</button></form></div>"
+      +"<div class=meta><div><span>经节点</span><b>"+esc(cur.ip||"")+"</b></div><div><span>节点归属</span><b>"+esc(cur.country||"")+"</b></div><div><span>连接自</span><b>"+esc(cur.since||"")+"</b></div>"+dur+"<div><span>健康心跳</span><b><span class=hbdot id=hbDot></span><span id=hbAgo>"+esc(ex.checked||"")+"</span></b></div><div><span>实测速度</span><b>"+speed+"</b></div><div><span>网页延时</span><b>"+web+"</b></div>"
+      +"<div><span>出口纯净度</span><b>"+(pu.score!=null?pu.score+" 分 · "+esc(pu.grade||""):"证据不足")+"</b></div></div>"
+      +(pu.ded&&pu.ded.length?"<div class=note>纯净度账单："+esc(pu.ded.join("；"))+(pu.lists_ts?"（黑名单数据更新于 "+new Date(pu.lists_ts*1000).toLocaleDateString()+"）":"")+"</div>":"")
+      +"</div>";
     var ipEl=$("#exitIp");
     if(ipEl)ipEl.addEventListener("click",function(){
       var t=ipEl.textContent;
@@ -1333,7 +1575,8 @@ function renderStats(d){
     +"<div class=stat><b>"+(s.res||0)+"</b><span>其中家宽</span></div>"
     +"<div class=stat><b>"+(s.countries||0)+"</b><span>覆盖国家</span></div>"
     +"<div class=stat><b>"+(s.alive||0)+"</b><span>池内可达（已探 "+(s.probed||0)+")</span></div>"
-    +"<div class=stat><b>"+(s.watch||0)+"</b><span>守候国家</span></div></div>";
+    +"<div class=stat><b>"+(s.watch||0)+"</b><span>守候国家</span></div>"
+    +"<div class=stat><b>"+(s.purity_avg==null?"—":s.purity_avg)+"</b><span>全池平均纯净度</span></div></div>";
   var bars=$("#ccBars");
   if(bars&&d.by_cc&&d.by_cc.length){
     var max=d.by_cc[0].total||1;
@@ -1512,6 +1755,7 @@ function rowHtml(n){
     +"<div>"+esc(n.speed)+" Mbps</div>"
     +"<div>"+esc(n.sessions)+"</div>"
     +"<div>"+nodeCell(n)+"</div>"
+    +"<div>"+(n.purity==null?"<span class=mut>—</span>":"<span class='pur "+(n.purity>=80?"pur-g":(n.purity>=65?"pur-m":"pur-b"))+"'>"+esc(n.purity)+"</span>")+"</div>"
     +"<div><span class=rank>"+esc(n.rank)+"</span></div>"
     +"<div class=acts>"+now+(n.cur?"":"<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(n.ip)+"'><button class=sm>切换</button></form>")
     +"<form method=post action='"+BASE+"/fav'><input type=hidden name=ip value='"+esc(n.ip)+"'><button class='sm favb'>"+(n.fav?"★":"☆")+"</button></form></div>";
@@ -1526,6 +1770,7 @@ function applyNS(){
     if(F.sort==="ping")return n.ping==null?1e9:n.ping;
     if(F.sort==="speed")return -(n.speed||0);
     if(F.sort==="rate")return -((n.rate==null?-1:n.rate));
+    if(F.sort==="purity")return -((n.purity==null?-1:n.purity));
     return -(n.rank||0);
   }
   arr.sort(function(a,b){
@@ -1544,9 +1789,9 @@ function buildVList(){
   var autoBtn=F.cc?"<form method=post action='"+BASE+"/auto'><input type=hidden name=cc value='"+esc(F.cc)+"'><button>连 "+esc(F.cc)+" 最优</button></form>":"";
   box.innerHTML="<div class=card><h2>节点（"+esc(F.cc||"全部")+"，共 "+NTOTAL+" 个，家宽 "+NRES+" 个）</h2><div class=frow>"+autoBtn+"</div>"
     +"<div class='frow nctrl'><input id=nsearch type=search placeholder='搜 IP / 运营商 / 国家…' value='"+esc(F.q)+"' autocomplete=off>"
-    +"<select id=nsort><option value=rank>按评分</option><option value=ping>按延迟</option><option value=speed>按速度</option><option value=rate>按成功率</option></select>"
+    +"<select id=nsort><option value=rank>按评分</option><option value=ping>按延迟</option><option value=speed>按速度</option><option value=rate>按成功率</option><option value=purity>按纯净度</option></select>"
     +"<span class=mut id=ncount></span></div>"
-    +"<div class=vwrap><div class=vinner><div class=vhead><div>IP</div><div>国家</div><div>归属</div><div>协议</div><div>API延迟</div><div>速度</div><div>在线</div><div>实测 / 成功率</div><div>评分</div><div></div></div>"
+    +"<div class=vwrap><div class=vinner><div class=vhead><div>IP</div><div>国家</div><div>归属</div><div>协议</div><div>API延迟</div><div>速度</div><div>在线</div><div>实测 / 成功率</div><div>纯净度</div><div>评分</div><div></div></div>"
     +"<div class=vscroll id=vscroll><div class=vspacer id=vspacer style='height:"+(NODES.length*ROW_H)+"px'></div></div></div></div>"
     +"<div class=note>归属按多信号判定；实测与成功率来自本机历史连接记录。IP 前圆点为后台可达轮探：绿 = 可达、红 = 不可达、灰 = 未探或探不了。当前节点自动置顶；列表为虚拟滚动，1200 个节点也不卡。</div></div>";
   var sc=$("#vscroll");
@@ -1662,7 +1907,7 @@ function applyData(d){
     else if(d.progress.step==="fail")toast(d.progress.detail||"连接失败",true);
   }
   window.__prevProg=d.progress;
-  if(seg("status",[d.current,d.mode]))renderStatus(d);
+  if(seg("status",[d.current,d.mode,d.purity]))renderStatus(d);
   if(seg("queue",d.queue))renderQueue(d);
   if(seg("stats",[d.stats,d.by_cc]))renderStats(d);
   if(seg("log",d.events))renderLog(d);
@@ -2073,9 +2318,10 @@ def main():
         cc = (sys.argv[2] if len(sys.argv) > 2 else "").upper() or None
         for n in rank(enrich(fetch_nodes()), cc)[:10]:
             mark = "家宽" if n.get("residential") is True else ("机房" if n.get("residential") is False else "未知")
-            print("%-16s %s %-4s [%s %s] ping=%-5s speed=%6.1fMbps sess=%-4s rank=%s" % (
+            print("%-16s %s %-4s [%s %s] ping=%-5s speed=%6.1fMbps sess=%-4s pur=%-4s rank=%s" % (
                 n["ip"], n["cc"], n.get("proto"), mark, (n.get("isp") or "")[:14],
-                n["ping"], n["speed"] / 1e6, n["sessions"], n["rank"]))
+                n["ping"], n["speed"] / 1e6, n["sessions"],
+                n.get("purity") if n.get("purity") is not None else "-", n["rank"]))
     elif cmd == "probe":
         cc = (sys.argv[2] if len(sys.argv) > 2 else "JP").upper()
         for n in rank(enrich(fetch_nodes()), cc)[:6]:
@@ -2098,7 +2344,14 @@ def main():
         st = get_state(); print(json.dumps(st.get("current"), ensure_ascii=False))
     elif cmd == "disconnect": disconnect()
     elif cmd == "check":
-        print(json.dumps(exit_check(cfg), ensure_ascii=False))
+        info = exit_check(cfg)
+        if info and info.get("status") == "success":
+            nodes = enrich(fetch_nodes())
+            cur_ip = (get_state().get("current") or {}).get("ip")
+            nd = next((n for n in nodes if n["ip"] == cur_ip), None)
+            sc, ded, grade = purity_of(info.get("query"), nd.get("residential") if nd else None)
+            info["purity"] = sc; info["purity_grade"] = grade; info["purity_ded"] = ded
+        print(json.dumps(info, ensure_ascii=False))
     elif cmd == "speedtest":
         print(json.dumps(measure_exit(cfg), ensure_ascii=False))
     elif cmd == "watchcheck":
@@ -2121,6 +2374,24 @@ def main():
         for ccw in st.get("watch", []):
             info = wst.get(ccw, {})
             print(" ", ccw, "家宽", info.get("count", 0), "个 | 最近检查", info.get("checked", "—"))
+    elif cmd == "purity":
+        ensure_purity()
+        if not _PURITY["ready"] or time.time() - _PURITY["fetched_ts"] > PURITY_TTL:
+            purity_refresh()
+        arg = sys.argv[2] if len(sys.argv) > 2 else None
+        if arg:
+            sc, ded, grade = purity_of(arg, None)
+            print(json.dumps({"ip": arg, "purity": sc, "grade": grade, "ded": ded},
+                             ensure_ascii=False))
+        else:
+            nodes = enrich(fetch_nodes())
+            vals = sorted(n["purity"] for n in nodes if n.get("purity") is not None)
+            if vals:
+                print("全池纯净度：n=%d 中位 %d 平均 %.1f 最低 %d 最高 %d（>=80 共 %d 个）" % (
+                    len(vals), vals[len(vals) // 2], sum(vals) / len(vals),
+                    vals[0], vals[-1], sum(1 for v in vals if v >= 80)))
+            else:
+                print("全池纯净度：证据不足（名单缺失或过期）")
     elif cmd == "serve":
         # 启动对账：state 记着已连接、但 tun 设备不在 = 关机/重启前的残影连接，
         # 清掉让面板与状态如实显示未连接（手动模式下也不会因此自动连接）
@@ -2134,6 +2405,7 @@ def main():
         threading.Thread(target=health_loop, args=(cfg,), daemon=True).start()
         threading.Thread(target=speed_loop, args=(cfg,), daemon=True).start()
         threading.Thread(target=probe_loop, daemon=True).start()
+        threading.Thread(target=purity_loop, daemon=True).start()
         threading.Thread(target=lambda: enrich(fetch_nodes()), daemon=True).start()
         Panel.cfg = cfg
         ThreadingHTTPServer((cfg["panel_bind"], cfg["panel_port"]), Panel).serve_forever()
