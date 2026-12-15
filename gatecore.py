@@ -1059,16 +1059,44 @@ def _preprobe(cands, timeout=2.5):
         else: unk.append(n)
     return resp, unk
 
-def connect_node(cfg, target, cc_hint=""):
-    """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。"""
+def connect_node(cfg, target, cc_hint="", allow_fallback=True):
+    """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。
+    手动指定 target 时（allow_fallback）先并发预探测目标与同国备选：目标无响应
+    直接跳过改试备选，目标隧道/验证失败也顺延备选，不让用户对着死节点干等
+    一次完整握手超时再手动重选。固定 IP 模式传 allow_fallback=False，只试目标。"""
     with TUNNEL.lock:
         set_progress("start", "准备候选列表")
         nodes = enrich(fetch_nodes())
         hist = get_history()
         favs = [ip for ip in get_state().get("favorites", []) if ip]
         favset = set(favs)
-        if target is not None:
+        if target is not None and not allow_fallback:
             cands = [target]
+        elif target is not None:
+            ranked = rank(nodes, target["cc"])
+            backups = [n for n in ranked if n["ip"] != target["ip"]]
+            res = [n for n in backups if n.get("residential") is True]
+            oth = [n for n in backups if n.get("residential") is not True]
+            pool = [target] + ((res[:6] + oth[:2]) if res else backups[:6])
+            set_progress("preprobe", "预探测目标与同国备选 %d 个" % len(pool))
+            resp, unk = _preprobe(pool)
+            resp_keys = {node_key(n) for n, _m in resp}
+            unk_keys = {node_key(n) for n in unk}
+            def _trial_key2(nm):
+                n, pms = nm
+                bonus = max(-20.0, min(20.0, (100.0 - pms) * 0.2)) if pms else 0.0
+                return -(rank_score(n, get_history()) + bonus)
+            g_resp = [n for n, _m in sorted(((n, m) for n, m in resp if n["ip"] != target["ip"]),
+                                            key=_trial_key2)]
+            g_unk = [n for n in unk if n["ip"] != target["ip"]]
+            if node_key(target) in resp_keys or node_key(target) in unk_keys:
+                cands = [target] + g_resp + g_unk
+            else:
+                add_event("手动选的 %s 预探测无响应，自动改试同国（%s）其它节点"
+                          % (target["ip"], target["cc"]))
+                cands = g_resp + g_unk
+            cands = cands[:6]
+            if not cands: cands = [target]  # 全无响应时兜底硬试目标本身
         else:
             # 收藏优先（冷备队列）：收藏按名单顺序排在全局候选之前；带国家提示时
             # 本国收藏最先、全局本国候选其次、他国收藏垫底，全灭才轮到全局——不断网优先。
@@ -1141,6 +1169,8 @@ def connect_node(cfg, target, cc_hint=""):
             except Exception: pass
             if target is None and favset and n["ip"] not in favset:
                 add_event("收藏节点均不可用，已回落全局排行")
+            elif target is not None and n["ip"] != target["ip"]:
+                add_event("手动目标 %s 不可用，已自动切换到同国节点 %s" % (target["ip"], n["ip"]))
             add_event("✓ 已连接 %s，出口 %s (%s, %s)" % (n["ip"], info.get("query"), info.get("country"), info.get("isp") or ""))
             clear_progress(True, "已连接 %s，出口 %s" % (n["ip"], info.get("query")))
             return True
@@ -1295,7 +1325,7 @@ def health_loop(cfg):
                     if mode == "fixed-ip":
                         nodes = enrich(fetch_nodes())
                         tgt = next((n for n in nodes if n["ip"] == cur["ip"]), None)
-                        if tgt: connect_node(cfg, tgt)
+                        if tgt: connect_node(cfg, tgt, allow_fallback=False)
                     elif mode in ("auto", "fixed-country"):
                         connect_node(cfg, None, st.get("cc", "") if mode == "fixed-country" else "")
                     else:
