@@ -1424,12 +1424,12 @@ pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--mut);bor
 #loadbar{position:fixed;top:0;left:0;right:0;height:3px;z-index:300;opacity:0;transition:opacity .3s;background:linear-gradient(90deg,#0a84ff,#00b894,#0a84ff);background-size:200% 100%;pointer-events:none}
 #loadbar.on{opacity:1;animation:barflow 1.1s linear infinite}
 @keyframes barflow{from{background-position:0 0}to{background-position:200% 0}}
-.ringwrap{position:relative;width:64px;height:64px;flex:none;margin-left:6px}
+.ringwrap{position:relative;width:64px;height:82px;flex:none;margin-left:6px}
 .ring{transform:rotate(-90deg)}
 .ringbg{fill:none;stroke:var(--border);stroke-width:5}
 .ringfg{fill:none;stroke-width:5;stroke-linecap:round;transition:stroke-dashoffset .9s cubic-bezier(.22,1,.36,1)}
-.ringnum{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;padding-bottom:13px}
-.ringlab{position:absolute;left:0;right:0;bottom:6px;text-align:center;font-size:9px;color:var(--mut)}
+.ringnum{position:absolute;top:0;left:0;right:0;height:64px;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:700;font-variant-numeric:tabular-nums}
+.ringlab{position:absolute;left:0;right:0;bottom:1px;text-align:center;font-size:10px;color:var(--mut)}
 .evrow{display:flex;gap:8px;align-items:flex-start;padding:5px 0;border-bottom:1px dashed var(--border);font-size:12.5px}
 .evrow:last-child{border-bottom:0}
 .evdot{width:7px;height:7px;border-radius:50%;flex:none;margin-top:5px}
