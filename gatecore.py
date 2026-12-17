@@ -132,6 +132,7 @@ def node_payload(n, hist, prb, favset, cur):
             "rank": n.get("rank"), "ms": e.get("ms"),
             "rate": (round(e["ok"] * 100 / tot) if tot else None),
             "probe_ok": pe.get("ok"), "probe_ms": pe.get("ms"), "purity": n.get("purity"),
+            "premium": bool(n.get("premium")),
             "fav": n["ip"] in favset, "cur": bool(cur) and n["ip"] == cur.get("ip")}
 
 def status_payload():
@@ -151,6 +152,7 @@ def status_payload():
     stats = {"total": len(nodes), "res": sum(1 for n in nodes if n.get("residential") is True),
              "countries": len(by_cc), "watch": len(st.get("watch", [])),
              "alive": alive, "probed": len(prb),
+             "premium": sum(1 for n in nodes if n.get("premium")),
              "purity_avg": (round(sum(pvals) / len(pvals)) if pvals else None)}
     fstat = st.get("fav_status", {})
     queue = []
@@ -297,20 +299,23 @@ DC_KEYWORDS = ["softether", "university", "academic", "data center", "datacenter
 PREFER_RES = os.environ.get("GATECORE_PREFER_RES", "1") != "0"
 
 def _isp_lookup(ips):
-    """ip-api 批量查归属（isp/org/as），结果缓存 24h 到 isp.json"""
+    """ip-api 批量查归属（isp/org/as + proxy/hosting 标记），结果缓存 24h 到 isp.json。
+    proxy/hosting 是精品层判定的一道门：双 False 才算未被风控库登记为代理/机房。"""
     cache = load_json(p("isp.json"), {})
     now = int(time.time())
-    todo = [ip for ip in ips if ip not in cache or now - cache[ip].get("ts", 0) > 86400]
+    todo = [ip for ip in ips if ip not in cache or "proxy" not in cache[ip]
+            or now - cache[ip].get("ts", 0) > 86400]
     for i in range(0, len(todo), 100):
         chunk = todo[i:i + 100]
         try:
-            body = json.dumps([{"query": ip, "fields": "status,query,isp,org,as"} for ip in chunk]).encode()
+            body = json.dumps([{"query": ip, "fields": "status,query,isp,org,as,proxy,hosting"} for ip in chunk]).encode()
             req = urllib.request.Request("http://ip-api.com/batch", data=body,
                                          headers={"Content-Type": "application/json", "User-Agent": "gatecore/1.0"})
             for item in json.loads(urllib.request.urlopen(req, timeout=25).read().decode()):
                 if item.get("status") == "success":
                     cache[item["query"]] = {"isp": item.get("isp", ""), "org": item.get("org", ""),
-                                            "as": item.get("as", ""), "ts": now}
+                                            "as": item.get("as", ""), "proxy": item.get("proxy"),
+                                            "hosting": item.get("hosting"), "ts": now}
         except Exception as ex:
             print("[classify] ip-api 查询失败:", ex, flush=True)
     save_json(p("isp.json"), cache)
@@ -322,6 +327,7 @@ def classify_nodes(nodes):
     for n in nodes:
         info = isp.get(n["ip"], {})
         n["isp"], n["org"], n["as"] = info.get("isp", ""), info.get("org", ""), info.get("as", "")
+        n["proxy"], n["hosting"] = info.get("proxy"), info.get("hosting")
         hn = (n.get("hostname") or "").lower(); op = (n.get("operator") or "").lower()
         blob = (n["isp"] + " " + n["org"] + " " + n["as"]).lower()
         if hn.startswith("public-vpn-") or "academic use only" in op or "nobori" in op:
@@ -333,6 +339,7 @@ def classify_nodes(nodes):
         else:
             n["residential"], n["cls_reason"] = None, "信号不足"
     purity_attach(nodes)
+    premium_attach(nodes)
     sync_residential(nodes)
     return nodes
 
@@ -568,6 +575,20 @@ def purity_attach(nodes):
         n["purity"] = purity_of(n["ip"], n.get("residential"))[0]
     return nodes
 
+def premium_attach(nodes):
+    """精品层判定（四门全过）：家宽归属 + ip-api proxy/hosting 双干净（未被风控库
+    登记为代理/机房）+ 纯净度 >=90 + 可达轮探绿。自动选节点优先精品层，精品
+    候选全灭才回落普通层（防降级、不断网优先）；面板以金色徽标标注、可筛选。
+    轮探未覆盖到的节点暂不算精品，轮探扫过后自动入层。"""
+    prb = get_probe()
+    for n in nodes:
+        pv = n.get("purity")
+        n["premium"] = bool(n.get("residential") is True
+                            and n.get("proxy") is False and n.get("hosting") is False
+                            and pv is not None and pv >= 90
+                            and (prb.get(n["ip"]) or {}).get("ok") is True)
+    return nodes
+
 # ---------------------------------------------------------------- history & ranking
 def get_history(): return load_json(p("history.json"), {})
 def hist_update(key, ok, ms=None):
@@ -593,6 +614,7 @@ def rank_score(n, hist):
     if PREFER_RES:
         if n.get("residential") is True: s += 70
         elif n.get("residential") is False: s -= 50
+    if n.get("premium"): s += 40  # 精品层：进候选池与同档排序的优先权（试连顺序另有硬分层）
     pv = n.get("purity")
     if pv is not None: s += max(-20.0, min(8.0, (pv - 80) * 0.4))  # 纯净度：同档微调，不压可达性与家宽优先
     if str(n.get("proto", "")).startswith("udp"): s += 15  # UDP 节点免 TCP-over-TCP 闷死
@@ -1075,9 +1097,10 @@ def connect_node(cfg, target, cc_hint="", allow_fallback=True):
         elif target is not None:
             ranked = rank(nodes, target["cc"])
             backups = [n for n in ranked if n["ip"] != target["ip"]]
-            res = [n for n in backups if n.get("residential") is True]
+            prem = [n for n in backups if n.get("premium")]
+            res = [n for n in backups if n.get("residential") is True and not n.get("premium")]
             oth = [n for n in backups if n.get("residential") is not True]
-            pool = [target] + ((res[:6] + oth[:2]) if res else backups[:6])
+            pool = [target] + ((prem[:5] + res[:3] + oth[:2]) if (prem or res) else backups[:6])
             set_progress("preprobe", "预探测目标与同国备选 %d 个" % len(pool))
             resp, unk = _preprobe(pool)
             resp_keys = {node_key(n) for n, _m in resp}
@@ -1085,10 +1108,11 @@ def connect_node(cfg, target, cc_hint="", allow_fallback=True):
             def _trial_key2(nm):
                 n, pms = nm
                 bonus = max(-20.0, min(20.0, (100.0 - pms) * 0.2)) if pms else 0.0
-                return -(rank_score(n, get_history()) + bonus)
+                return (0 if n.get("premium") else 1, -(rank_score(n, get_history()) + bonus))
             g_resp = [n for n, _m in sorted(((n, m) for n, m in resp if n["ip"] != target["ip"]),
                                             key=_trial_key2)]
-            g_unk = [n for n in unk if n["ip"] != target["ip"]]
+            g_unk = sorted((n for n in unk if n["ip"] != target["ip"]),
+                           key=lambda n: 0 if n.get("premium") else 1)
             if node_key(target) in resp_keys or node_key(target) in unk_keys:
                 cands = [target] + g_resp + g_unk
             else:
@@ -1108,9 +1132,13 @@ def connect_node(cfg, target, cc_hint="", allow_fallback=True):
             else:
                 fav_in, fav_out = fav_nodes, []
             ranked = rank(nodes, cc_hint or None)
-            res = [n for n in ranked if n.get("residential") is True and n["ip"] not in favset]
+            prem = [n for n in ranked if n.get("premium") and n["ip"] not in favset]
+            res = [n for n in ranked if n.get("residential") is True and not n.get("premium")
+                   and n["ip"] not in favset]
             oth = [n for n in ranked if n.get("residential") is not True and n["ip"] not in favset]
-            pool = (res[:8] + oth[:3]) if res else [n for n in ranked if n["ip"] not in favset][:8]
+            # 防降级：候选池先装精品、再装普通家宽、最后其它；试连顺序同样硬分层，
+            # 精品候选全灭才轮到普通层——标准不降凑数，但不断网优先。
+            pool = (prem[:6] + res[:4] + oth[:2]) if (prem or res) else [n for n in ranked if n["ip"] not in favset][:8]
             pool = fav_in + pool + fav_out
             set_progress("preprobe", "并发探测 %d 个候选" % len(pool))
             resp, unk = _preprobe(pool)
@@ -1119,7 +1147,7 @@ def connect_node(cfg, target, cc_hint="", allow_fallback=True):
             def _trial_key(nm):
                 n, pms = nm
                 bonus = max(-20.0, min(20.0, (100.0 - pms) * 0.2)) if pms else 0.0
-                return -(rank_score(n, get_history()) + bonus)
+                return (0 if n.get("premium") else 1, -(rank_score(n, get_history()) + bonus))
             g_resp = sorted(((n, m) for n, m in resp if n["ip"] not in favset), key=_trial_key)
             fav_in_trials = [n for n in fav_in
                              if node_key(n) in resp_keys or node_key(n) in unk_keys]
@@ -1127,8 +1155,10 @@ def connect_node(cfg, target, cc_hint="", allow_fallback=True):
                               if node_key(n) in resp_keys or node_key(n) in unk_keys]
             # 试连顺序与候选池保持一致：本国收藏 → 全局已响应 → 全局待试 → 他国收藏垫底。
             # （旧写法把他国收藏并进首段，选了 US 也会先连上 JP 收藏。）
+            unk_sorted = sorted((n for n in unk if n["ip"] not in favset),
+                                key=lambda n: 0 if n.get("premium") else 1)
             cands = (fav_in_trials + [n for n, _m in g_resp]
-                     + [n for n in unk if n["ip"] not in favset] + fav_out_trials)[:8]
+                     + unk_sorted + fav_out_trials)[:8]
             add_event("预探测：%d 个候选中 %d 个有响应、%d 个待试、%d 个无响应跳过"
                       % (len(pool), len(resp), len(unk), len(pool) - len(resp) - len(unk)))
             if favs:
@@ -1169,6 +1199,8 @@ def connect_node(cfg, target, cc_hint="", allow_fallback=True):
             except Exception: pass
             if target is None and favset and n["ip"] not in favset:
                 add_event("收藏节点均不可用，已回落全局排行")
+            if target is None and not n.get("premium") and any(c.get("premium") for c in cands):
+                add_event("精品候选均不可用，已回落普通层（防降级让位于不断网）")
             elif target is not None and n["ip"] != target["ip"]:
                 add_event("手动目标 %s 不可用，已自动切换到同国节点 %s" % (target["ip"], n["ip"]))
             add_event("✓ 已连接 %s，出口 %s (%s, %s)" % (n["ip"], info.get("query"), info.get("country"), info.get("isp") or ""))
@@ -1402,6 +1434,7 @@ tr.cur td{background:var(--cur)}
 .badge{display:inline-block;background:var(--badge-bg);color:var(--badge-tx);border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600}
 .badge.dc{background:var(--badge-dc-bg);color:var(--badge-dc-tx)}
 .badge.now{background:#0a84ff;color:#fff;margin-right:6px}
+.badge.prem{background:#f5c542;color:#4a3500}
 .rank{display:inline-block;min-width:30px;text-align:center;background:var(--rank-bg);border-radius:8px;padding:2px 6px;font-weight:600;color:var(--chip-tx)}
 .pur{display:inline-block;min-width:30px;text-align:center;border-radius:8px;padding:2px 6px;font-weight:600}
 .pur-g{background:var(--badge-bg);color:var(--badge-tx)}
@@ -1506,8 +1539,8 @@ document.addEventListener("submit",function(e){
     e.preventDefault();
     var ccIn=$("input[name=cc]",f);
     F.cc=ccIn?ccIn.value.toUpperCase():"";
-    var r=$("input[name=res]",f),fv=$("input[name=fav]",f),al=$("input[name=alive]",f);
-    F.res=!!(r&&r.checked);F.fav=!!(fv&&fv.checked);F.alive=!!(al&&al.checked);
+    var r=$("input[name=res]",f),fv=$("input[name=fav]",f),al=$("input[name=alive]",f),pr=$("input[name=prem]",f);
+    F.res=!!(r&&r.checked);F.fav=!!(fv&&fv.checked);F.alive=!!(al&&al.checked);F.prem=!!(pr&&pr.checked);
     loadNodes();return;
   }
   e.preventDefault();
@@ -1603,6 +1636,7 @@ function renderStats(d){
   box.innerHTML="<div class=stats>"
     +"<div class=stat><b>"+(s.total||0)+"</b><span>节点总数</span></div>"
     +"<div class=stat><b>"+(s.res||0)+"</b><span>其中家宽</span></div>"
+    +"<div class=stat><b>"+(s.premium||0)+"</b><span>精品层</span></div>"
     +"<div class=stat><b>"+(s.countries||0)+"</b><span>覆盖国家</span></div>"
     +"<div class=stat><b>"+(s.alive||0)+"</b><span>池内可达（已探 "+(s.probed||0)+")</span></div>"
     +"<div class=stat><b>"+(s.watch||0)+"</b><span>守候国家</span></div>"
@@ -1766,7 +1800,7 @@ function drawChart(m,scrubIdx){
 setInterval(function(){if(window.__lastMetrics&&!window.__scrubbing)drawChart(window.__lastMetrics)},900);
 
 /* ---------- 节点虚拟列表（搜索 + 排序 + 当前置顶） ---------- */
-var F={cc:"",res:false,fav:false,alive:false,q:"",sort:"rank"},NODES=[],NODES_ALL=[],NTOTAL=0,NRES=0,ROW_H=45;
+var F={cc:"",res:false,fav:false,alive:false,prem:false,q:"",sort:"rank"},NODES=[],NODES_ALL=[],NTOTAL=0,NRES=0,ROW_H=45;
 function nodeCell(n){
   if(n.ms!=null)return esc(n.ms)+" ms / "+(n.rate!=null?n.rate+"%":"—");
   if(n.probe_ok===true)return "<span class=badge>可达 "+esc(n.probe_ms)+" ms</span>";
@@ -1776,6 +1810,7 @@ function nodeCell(n){
 function rowHtml(n){
   var dot=n.probe_ok===true?"<span class=pdot style='background:#1db954'></span>":(n.probe_ok===false?"<span class=pdot style='background:#d3382c'></span>":"<span class=pdot style='background:#c3ced8'></span>");
   var badge=n.res===true?"<span class=badge>家宽</span>":(n.res===false?"<span class='badge dc'>机房</span>":"<span class=mut>未知</span>");
+  if(n.premium)badge+=" <span class='badge prem'>精品</span>";
   var now=n.cur?"<span class='badge now'>当前</span>":"";
   return "<div>"+dot+"<b>"+esc(n.ip)+"</b></div>"
     +"<div>"+flag(n.cc)+" "+esc(n.cc)+"</div>"
@@ -1823,7 +1858,7 @@ function buildVList(){
     +"<span class=mut id=ncount></span></div>"
     +"<div class=vwrap><div class=vinner><div class=vhead><div>IP</div><div>国家</div><div>归属</div><div>协议</div><div>API延迟</div><div>速度</div><div>在线</div><div>实测 / 成功率</div><div>纯净度</div><div>评分</div><div></div></div>"
     +"<div class=vscroll id=vscroll><div class=vspacer id=vspacer style='height:"+(NODES.length*ROW_H)+"px'></div></div></div></div>"
-    +"<div class=note>归属按多信号判定；实测与成功率来自本机历史连接记录。IP 前圆点为后台可达轮探：绿 = 可达、红 = 不可达、灰 = 未探或探不了。当前节点自动置顶；列表为虚拟滚动，1200 个节点也不卡。</div></div>";
+    +"<div class=note>归属按多信号判定；实测与成功率来自本机历史连接记录。IP 前圆点为后台可达轮探：绿 = 可达、红 = 不可达、灰 = 未探或探不了。金色「精品」= 家宽 + ip-api 双干净 + 纯净度 ≥90 + 可达四门全过，自动选节点优先精品层、全灭才回落普通层。当前节点自动置顶；列表为虚拟滚动，1200 个节点也不卡。</div></div>";
   var sc=$("#vscroll");
   sc.addEventListener("scroll",function(){requestAnimationFrame(renderRows)});
   var si=$("#nsearch"),so=$("#nsort"),tm=null;
@@ -1845,7 +1880,7 @@ function renderRows(){
 }
 function loadNodes(){
   var box=$("#dynNodes");if(box)box.classList.add("loading");
-  var qs="?limit=1500&offset=0"+(F.cc?"&cc="+encodeURIComponent(F.cc):"")+(F.res?"&res=1":"")+(F.fav?"&fav=1":"")+(F.alive?"&alive=1":"");
+  var qs="?limit=1500&offset=0"+(F.cc?"&cc="+encodeURIComponent(F.cc):"")+(F.res?"&res=1":"")+(F.fav?"&fav=1":"")+(F.alive?"&alive=1":"")+(F.prem?"&prem=1":"");
   fetch(BASE+"/api/nodes"+qs).then(function(r){return r.json()}).then(function(d){
     NODES_ALL=d.rows||[];NTOTAL=d.total||0;NRES=d.res||0;
     if(box)box.classList.remove("loading");
@@ -1952,8 +1987,8 @@ function applyData(d){
   var f=$$("form").filter(function(x){return (x.method||"get").toUpperCase()==="GET"})[0];
   if(f){
     var ccIn=$("input[name=cc]",f);if(ccIn)F.cc=ccIn.value.toUpperCase();
-    var r=$("input[name=res]",f),fv=$("input[name=fav]",f),al=$("input[name=alive]",f);
-    F.res=!!(r&&r.checked);F.fav=!!(fv&&fv.checked);F.alive=!!(al&&al.checked);
+    var r=$("input[name=res]",f),fv=$("input[name=fav]",f),al=$("input[name=alive]",f),pr=$("input[name=prem]",f);
+    F.res=!!(r&&r.checked);F.fav=!!(fv&&fv.checked);F.alive=!!(al&&al.checked);F.prem=!!(pr&&pr.checked);
   }
   loadNodes();
   startStream();
@@ -2006,6 +2041,7 @@ class Panel(BaseHTTPRequestHandler):
         res_only = (q.get("res") or [""])[0] == "1"
         fav_only = (q.get("fav") or [""])[0] == "1"
         alive_only = (q.get("alive") or [""])[0] == "1"
+        prem_only = (q.get("prem") or [""])[0] == "1"
         try: offset = max(0, int((q.get("offset") or ["0"])[0]))
         except Exception: offset = 0
         try: limit = min(1500, max(1, int((q.get("limit") or ["400"])[0])))
@@ -2021,6 +2057,7 @@ class Panel(BaseHTTPRequestHandler):
         if alive_only:
             prb0 = get_probe()
             ranked = [n for n in ranked if (prb0.get(n["ip"]) or {}).get("ok") is True]
+        if prem_only: ranked = [n for n in ranked if n.get("premium")]
         hist = get_history(); prb = get_probe(); favset = set(st.get("favorites", []))
         rows = [node_payload(n, hist, prb, favset, cur) for n in ranked[offset:offset + limit]]
         self._json({"total": len(ranked), "res": res_ranked, "cc": cc, "rows": rows})
@@ -2077,6 +2114,7 @@ class Panel(BaseHTTPRequestHandler):
         res_only = (q.get("res") or [""])[0] == "1"
         fav_only = (q.get("fav") or [""])[0] == "1"
         alive_only = (q.get("alive") or [""])[0] == "1"
+        prem_only = (q.get("prem") or [""])[0] == "1"
         st = get_state(); cur = st.get("current")
         mode = st.get("mode", "manual")
         mode_label = {"manual": "手动模式", "auto": "智能自动", "fixed-country": "固定国家", "fixed-ip": "固定 IP"}.get(mode, mode)
@@ -2094,8 +2132,10 @@ class Panel(BaseHTTPRequestHandler):
             if alive_only:
                 prb0 = get_probe()
                 ranked = [n for n in ranked if (prb0.get(n["ip"]) or {}).get("ok") is True]
+            if prem_only: ranked = [n for n in ranked if n.get("premium")]
+            prem_all = sum(1 for n in nodes if n.get("premium"))
         except Exception as ex:
-            nodes = []; ranked = []; res_ranked = 0; res_all = 0; cc_all = 0
+            nodes = []; ranked = []; res_ranked = 0; res_all = 0; cc_all = 0; prem_all = 0
             err_html = "<div class='card err'>节点列表拉取失败：%s</div>" % esc(ex)
         top = """<div class=top><div class=logo>G</div><div><h1>gatecore</h1><div class=sub>家宽出口核心 · VPN Gate</div></div><span class=pill>%s</span></div>""" % esc(mode_label)
         uname = self.cfg["panel_user"]
@@ -2133,8 +2173,8 @@ class Panel(BaseHTTPRequestHandler):
             <div class=chips><span class=chip>出口未建立</span></div>
             <div class=mut style='margin-top:8px'>从下方节点列表选一个连接，或按国家自动选最优。</div>
             </div></div></div>"""
-        stats = """<div class=stats><div class=stat><b>%d</b><span>节点总数</span></div><div class=stat><b>%d</b><span>其中家宽</span></div><div class=stat><b>%d</b><span>覆盖国家</span></div><div class=stat><b>%d</b><span>守候国家</span></div></div>""" % (
-            len(nodes), res_all, cc_all, len(st.get("watch", [])))
+        stats = """<div class=stats><div class=stat><b>%d</b><span>节点总数</span></div><div class=stat><b>%d</b><span>其中家宽</span></div><div class=stat><b>%d</b><span>精品层</span></div><div class=stat><b>%d</b><span>覆盖国家</span></div><div class=stat><b>%d</b><span>守候国家</span></div></div>""" % (
+            len(nodes), res_all, prem_all, cc_all, len(st.get("watch", [])))
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
                         for v, label in [("manual", "手动（不自动切换）"), ("auto", "智能自动"), ("fixed-country", "固定国家"), ("fixed-ip", "固定 IP")])
         ctrl = """<div class=card><h2>控制</h2>
@@ -2145,7 +2185,8 @@ class Panel(BaseHTTPRequestHandler):
         <label><input type=checkbox name=res value=1%s> 只看家宽</label>
         <label><input type=checkbox name=fav value=1%s> 只看收藏</label>
         <label><input type=checkbox name=alive value=1%s> 只看可达</label>
-        <button class=gray>筛选</button></form></div></div>""" % (base, modes, esc(st.get("cc", "")), base, base, esc(cc), " checked" if res_only else "", " checked" if fav_only else "", " checked" if alive_only else "")
+        <label><input type=checkbox name=prem value=1%s> 只看精品</label>
+        <button class=gray>筛选</button></form></div></div>""" % (base, modes, esc(st.get("cc", "")), base, base, esc(cc), " checked" if res_only else "", " checked" if fav_only else "", " checked" if alive_only else "", " checked" if prem_only else "")
         wst = load_json(p("watch_state.json"), {})
         wrows = []
         for ccw in st.get("watch", []):
@@ -2203,7 +2244,7 @@ class Panel(BaseHTTPRequestHandler):
             if n.get("residential") is True: badge = "<span class=badge>家宽</span>"
             elif n.get("residential") is False: badge = "<span class='badge dc'>机房</span>"
             else: badge = "<span class=mut>未知</span>"
-            own = badge + " " + esc((n.get("isp") or "")[:16])
+            own = badge + (" <span class='badge prem'>精品</span>" if n.get("premium") else "") + " " + esc((n.get("isp") or "")[:16])
             is_cur = bool(cur) and n["ip"] == cur.get("ip")
             now = "<span class='badge now'>当前</span>" if is_cur else ""
             pe = prb.get(n["ip"])
